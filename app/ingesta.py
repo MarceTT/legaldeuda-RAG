@@ -1,7 +1,7 @@
 """
 Pipeline de ingestión de documentos legales.
 
-Replica exactamente los nodos de n8n:
+Soporta NVIDIA y OpenAI embeddings:
 - HTTP Request → HTML Parser → Text Splitter → Embeddings → Qdrant
 - Read File → PDF Loader → Text Splitter → Embeddings → Qdrant
 """
@@ -9,25 +9,29 @@ import httpx
 from pathlib import Path
 from bs4 import BeautifulSoup
 from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from langchain_community.document_loaders import PyPDFLoader
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, VectorParams
 
 from app.config import settings
+from app.embeddings import NvidiaEmbeddings
 
 
 def _get_embeddings():
-    """Retorna el modelo de embeddings (mismo que usaba n8n)."""
-    return OpenAIEmbeddings(
-        model="text-embedding-3-small",
-        api_key=settings.openai_api_key
-    )
+    """Retorna el modelo de embeddings según la configuración."""
+    if settings.embedding_provider == "nvidia":
+        return NvidiaEmbeddings()
+    else:
+        from langchain_openai import OpenAIEmbeddings
+        return OpenAIEmbeddings(
+            model="text-embedding-3-small",
+            api_key=settings.openai_api_key
+        )
 
 
 def _get_splitter():
-    """Retorna el text splitter con la misma configuración que n8n."""
+    """Retorna el text splitter con la configuración establecida."""
     return RecursiveCharacterTextSplitter(
         chunk_size=settings.chunk_size,
         chunk_overlap=settings.chunk_overlap,
@@ -35,17 +39,42 @@ def _get_splitter():
     )
 
 
-def _get_qdrant_store(embeddings):
-    """Retorna el vector store conectado a la colección existente."""
+def _ensure_collection_exists():
+    """Crea la colección de legislación en Qdrant si no existe."""
     client = QdrantClient(url=settings.qdrant_url)
-
-    # Crear colección si no existe
+    
     if not client.collection_exists(settings.qdrant_collection):
+        print(f"[Qdrant] Creando colección: {settings.qdrant_collection} (dim={settings.embedding_dimension})")
         client.create_collection(
             collection_name=settings.qdrant_collection,
-            vectors_config=VectorParams(size=1536, distance=Distance.COSINE)
+            vectors_config=VectorParams(
+                size=settings.embedding_dimension,
+                distance=Distance.COSINE
+            )
         )
+    return client
 
+
+def ensure_casos_collection_exists():
+    """Crea la colección de casos citables en Qdrant si no existe."""
+    client = QdrantClient(url=settings.qdrant_url)
+    
+    if not client.collection_exists(settings.casos_collection):
+        print(f"[Qdrant] Creando colección: {settings.casos_collection} (dim={settings.embedding_dimension})")
+        client.create_collection(
+            collection_name=settings.casos_collection,
+            vectors_config=VectorParams(
+                size=settings.embedding_dimension,
+                distance=Distance.COSINE
+            )
+        )
+    return client
+
+
+def _get_qdrant_store(embeddings):
+    """Retorna el vector store conectado a la colección."""
+    client = _ensure_collection_exists()
+    
     return QdrantVectorStore(
         client=client,
         collection_name=settings.qdrant_collection,
@@ -56,9 +85,6 @@ def _get_qdrant_store(embeddings):
 async def ingestar_url(url: str) -> dict:
     """
     Ingesta un documento desde una URL web.
-
-    Replica del flujo n8n:
-    HTTP Request → HTML Parser → Text Splitter → Embeddings → Qdrant
     """
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.get(url)
@@ -97,9 +123,6 @@ async def ingestar_url(url: str) -> dict:
 async def ingestar_pdf(ruta_pdf: str) -> dict:
     """
     Ingesta un documento PDF.
-
-    Replica del flujo n8n para PDFs:
-    Read File → PDF Loader → Text Splitter → Embeddings → Qdrant
     """
     path = Path(ruta_pdf)
     if not path.exists():
@@ -142,4 +165,6 @@ def get_collection_stats() -> dict:
         "vectors_count": info.vectors_count,
         "points_count": info.points_count,
         "status": info.status.value,
+        "embedding_provider": settings.embedding_provider,
+        "embedding_dimension": settings.embedding_dimension,
     }
